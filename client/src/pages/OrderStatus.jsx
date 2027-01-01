@@ -4,6 +4,7 @@ import api, { errorMessage } from '../lib/api';
 import { formatMoney } from '../lib/format';
 import { readJSON } from '../lib/storage';
 import { connectSocket } from '../lib/socket';
+import { createOrderPoller, isFinal } from '../lib/orderStatusPoller';
 import VegMark from '../components/menu/VegMark';
 
 const STEPS = [
@@ -13,10 +14,6 @@ const STEPS = [
   { key: 'served', label: 'Served', hint: 'Enjoy your meal! 🍽️' },
 ];
 
-// Live updates come over Socket.io; this slow poll is only a safety net.
-const POLL_MS = 30000;
-const isFinal = (status) => ['served', 'cancelled'].includes(status);
-
 export default function OrderStatus() {
   const { trackingToken } = useParams();
   const [data, setData] = useState(null);
@@ -24,42 +21,36 @@ export default function OrderStatus() {
   const menuPath = readJSON('tabletap:lastMenu', null);
 
   useEffect(() => {
-    let timer;
-    let stopped = false;
     const socket = connectSocket();
+    const poller = createOrderPoller({
+      fetchOrder: () => api.get(`/public/orders/${trackingToken}`).then((res) => res.data),
+      onData: (next) => {
+        setData(next);
+        setError('');
+      },
+      onError: (err) => setError(errorMessage(err)),
+    });
 
-    const load = async () => {
-      clearTimeout(timer);
-      try {
-        const res = await api.get(`/public/orders/${trackingToken}`);
-        if (stopped) return;
-        setData(res.data);
-        if (!isFinal(res.data.order.status)) timer = setTimeout(load, POLL_MS);
-      } catch (err) {
-        if (!stopped) setError(errorMessage(err));
-      }
-    };
-
-    // (Re)join this order's room on every connect, then catch up on anything missed.
+    // (Re)join this order's room on every connect. The initial load does not wait for it.
     socket.on('connect', () => {
       socket.emit('order:subscribe', trackingToken);
-      load();
     });
     socket.on('order:updated', (order) => {
       // A logged-in staff member's socket also gets every order in the restaurant; ignore the rest.
       if (order.trackingToken !== trackingToken) return;
       setData((prev) => (prev ? { ...prev, order } : prev));
-      if (isFinal(order.status)) clearTimeout(timer);
+      setError('');
+      poller.update(order);
     });
+    poller.load();
 
     return () => {
-      stopped = true;
-      clearTimeout(timer);
+      poller.stop();
       socket.disconnect();
     };
   }, [trackingToken]);
 
-  if (error) return <div className="grid min-h-screen place-items-center bg-sand px-6 text-center"><p className="display text-3xl">{error}</p></div>;
+  if (error && !data) return <div className="grid min-h-screen place-items-center bg-sand px-6 text-center"><p className="display text-3xl">{error}</p></div>;
   if (!data) return <div className="grid min-h-screen place-items-center bg-sand text-stone-500">Loading your order…</div>;
 
   const { order, restaurant } = data;
